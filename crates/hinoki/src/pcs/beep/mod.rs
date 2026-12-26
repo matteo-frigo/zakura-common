@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod compact_mask;
+pub(super) mod polynomial;
 
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
@@ -26,10 +27,10 @@ const FIRST_FOLD_LOG: usize = 4;
 // The transcript frame binds the compact mask and the trailing-zero layout.
 const COMPACT_MASK_FLAGS: u8 = 0b1110_0000;
 const BINDING_SAMPLES: usize = 2;
-const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
+pub(super) const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
 pub(crate) struct Binding {
     pub(crate) mixer_seed: Seed,
-    pub(crate) values: [u8; BINDING_BYTES],
+    pub(crate) values: Vec<u8>,
 }
 
 impl Binding {
@@ -294,7 +295,7 @@ impl Policy {
             let lanes_log = self.levels[0].lanes_log;
             let lanes = 1 << lanes_log;
             let mut lane_sums = vec![F::ZERO; lanes];
-            let mut values = [0; BINDING_BYTES];
+            let mut values = vec![0; BINDING_BYTES];
             for (dst, z) in values
                 .as_chunks_mut()
                 .0
@@ -309,7 +310,7 @@ impl Policy {
             return Binding { mixer_seed, values };
         }
         let weights = self.binding_weights(root, &NovelBasis::new(self.packed_log), &mixer_seed);
-        let mut values = [0; BINDING_BYTES];
+        let mut values = vec![0; BINDING_BYTES];
         for (dst, row) in values.as_chunks_mut().0.iter_mut().zip(weights) {
             *dst = dot(message, &row).to_bytes();
         }
@@ -633,8 +634,12 @@ enum Work {
 
 impl<'a> Transcript<'a> {
     fn new(wire: Wire<'a>) -> Self {
+        Self::with_domain(wire, "Halo2 BEEP opening v1")
+    }
+
+    fn with_domain(wire: Wire<'a>, domain: &str) -> Self {
         Self {
-            challenger: Blake2sTranscript::with_domain("Halo2 BEEP opening v1"),
+            challenger: Blake2sTranscript::with_domain(domain),
             wire,
             #[cfg(feature = "std")]
             grinding: None,
@@ -1231,7 +1236,7 @@ mod tests {
         let policy = Policy::new(16, [6, 7], 18, 4, 33_427, None).unwrap();
         let binding = Binding {
             mixer_seed: [1; 32],
-            values: [2; BINDING_BYTES],
+            values: vec![2; BINDING_BYTES],
         };
         let claim = |weights: Vec<F>| PackedClaim {
             root: [3; size_of::<Hash>()],
@@ -1246,6 +1251,26 @@ mod tests {
         }
         for proof in [&[][..], &[0; 7], &[0; 4096], &[0xff; 4096]] {
             assert!(!verify(&policy, claim(vec![F::ONE; words]), proof));
+        }
+    }
+
+    #[test]
+    fn scalar_payment_communication() {
+        for (log, data, queries, views) in
+            [(16, 62_280, [37, 28], 1385), (17, 100_656, [35, 27], 1650)]
+        {
+            let policy = Policy::new(log, [6, 8], 18, 3, data, Some([14, 10])).unwrap();
+            assert_eq!(
+                policy.security(&policy.initial_params(), 0).queries,
+                queries[0]
+            );
+            assert_eq!(
+                policy
+                    .security(&policy.params(1, log - FIRST_FOLD_LOG), 1)
+                    .queries,
+                queries[1]
+            );
+            assert_eq!(policy.view_count(), views);
         }
     }
 

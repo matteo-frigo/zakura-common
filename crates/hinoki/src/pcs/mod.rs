@@ -7,15 +7,17 @@ pub(crate) use {beep::with_fixed_randomness, bitz::with_image_cache};
 pub(super) mod bitz;
 mod commitment;
 mod gkr;
+mod policy;
 mod ring_switch;
 
-pub(super) use self::beep::{Binding, Policy};
+pub(super) use self::beep::{Binding, Policy as ScalarPolicy, polynomial::PolynomialPolicy};
 pub(super) use self::gkr::transcript_masks::{
     Affine as MaskedValue, Layout as CircuitMasks, State as MaskState,
 };
+pub(super) use self::policy::Policy;
 use self::{
     beep::PackedClaim,
-    commitment::{Hash, Oracle, Seed},
+    commitment::{Hash, Oracle},
 };
 use alloc::{vec, vec::Vec};
 
@@ -242,12 +244,16 @@ impl BinaryMasks {
 pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
-    mixer_seed: Seed,
+    prepared: Option<beep::polynomial::Prepared>,
     binary_masks: Vec<F>,
 }
 
 impl CommittedWitness {
-    pub(super) fn new(policy: &Policy, witness: &Packed, mask_layout: BinaryMasks) -> Option<Self> {
+    pub(super) fn new(
+        policy: &Policy,
+        witness: &Packed,
+        mask_layout: BinaryMasks,
+    ) -> Option<(Self, Binding)> {
         let (pairs, _) = witness.words.as_chunks::<2>();
         let mut message: Vec<_> = pairs
             .iter()
@@ -263,22 +269,31 @@ impl CommittedWitness {
         let binary_masks = mask_layout.sample()?;
         message.truncate(mask_layout.witness_words);
         message.extend_from_slice(&binary_masks);
-        let (message, mixer_seed) = policy.prepare_message(&message)?;
+        let (message, mixer_seed) = match policy {
+            Policy::Scalar(p) => p.prepare_message(&message)?,
+            Policy::Polynomial(p) => p.prepare_message(&message)?,
+        };
         let oracle = beep::commit(policy.initial_params(), &message)?;
-        Some(Self {
-            message,
-            oracle,
-            mixer_seed,
-            binary_masks,
-        })
+        let (binding, prepared) = match policy {
+            Policy::Scalar(p) => (p.bind(oracle.root(), &message, mixer_seed), None),
+            Policy::Polynomial(p) => {
+                let (binding, prepared) = p.bind(oracle.root(), &message, mixer_seed)?;
+                (binding, Some(prepared))
+            }
+        };
+        Some((
+            Self {
+                message,
+                oracle,
+                prepared,
+                binary_masks,
+            },
+            binding,
+        ))
     }
 
     pub(super) fn root(&self) -> Root {
         Root(self.oracle.root())
-    }
-
-    pub(super) fn binding(&self, policy: &Policy) -> Binding {
-        policy.bind(self.root().0, &self.message, self.mixer_seed)
     }
 }
 
@@ -391,8 +406,25 @@ impl Opening<'_> {
             weights,
             target,
         };
-        let proof = beep::prove(self.policy, claim, &committed.message, &committed.oracle)
-            .ok_or("BEEP opening failed")?;
+        let proof = match self.policy {
+            Policy::Scalar(p) => beep::prove(p, claim, &committed.message, &committed.oracle),
+            Policy::Polynomial(p) => p.prove(
+                claim,
+                &committed.message,
+                &committed.oracle,
+                committed
+                    .prepared
+                    .as_ref()
+                    .ok_or("missing polynomial fingerprint")?,
+            ),
+        }
+        .ok_or("packed opening failed")?;
+        #[cfg(feature = "std")]
+        if std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some() {
+            let header =
+                self.root.0.len() + self.binding.mixer_seed.len() + self.binding.values.len();
+            eprintln!("packed_opening bytes={}", header + proof.len());
+        }
         let mut opening = opening.into_bytes();
         opening.extend_from_slice(&proof);
         Ok(PairedProof { reduction, opening })
@@ -427,7 +459,11 @@ impl Opening<'_> {
             weights,
             target,
         };
-        beep::verify(self.policy, claim, opening.remaining()).then_some(())
+        match self.policy {
+            Policy::Scalar(p) => beep::verify(p, claim, opening.remaining()),
+            Policy::Polynomial(p) => p.verify(claim, opening.remaining()),
+        }
+        .then_some(())
     }
 }
 

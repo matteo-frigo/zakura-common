@@ -72,10 +72,10 @@ impl HinokiKey {
             .opening
             .pad(&witness)
             .ok_or("could not allocate fp64 bridge pads")?;
-        let commitment = CommittedWitness::new(&self.beep, &padding.witness, self.binary_masks)
-            .ok_or("could not commit to the masked fp64 witness")?;
+        let (commitment, binding) =
+            CommittedWitness::new(&self.beep, &padding.witness, self.binary_masks)
+                .ok_or("could not commit to the masked fp64 witness")?;
         let root = commitment.root();
-        let binding = commitment.binding(&self.beep);
         stage("fp64 commit");
         let mut transcript = self.transcript(instance, root, &binding);
         transcript.absorb_slice(TRANSCRIPT_TAG);

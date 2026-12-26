@@ -73,6 +73,7 @@ impl HinokiKey {
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &HinokiProof) -> Option<()> {
         self.accepts_instance(instance).then_some(())?;
+        (proof.binding.values.len() == self.beep.binding_bytes()).then_some(())?;
         let mut transcript = self.transcript(instance, proof.root, &proof.binding);
         transcript.absorb_slice(TRANSCRIPT_TAG);
         check_work(&mut transcript, proof.nonce)?;

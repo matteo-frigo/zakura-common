@@ -347,6 +347,23 @@ impl NovelBasis {
         }
     }
 
+    /// Monic subspace polynomials S_i, stored at exponents 1, 2, 4, ...,
+    /// with the scale and inverse scale used by the normalized basis.
+    pub(super) fn subspace_polynomials(&self) -> Vec<(Vec<F>, F, F)> {
+        let mut coefficients = vec![F::ONE];
+        let mut result = Vec::new();
+        for (&norm, &inverse) in self.normalizers.iter().zip(&self.inverses) {
+            result.push((coefficients.clone(), norm, inverse));
+            // S_(i+1) = S_i^2 + norm * S_i.
+            coefficients.push(F::ZERO);
+            for j in (1..coefficients.len()).rev() {
+                coefficients[j] = coefficients[j] * norm + coefficients[j - 1].square();
+            }
+            coefficients[0] *= norm;
+        }
+        result
+    }
+
     fn subspace(&self, i: usize, mut point: F) -> F {
         for &norm in &self.normalizers[..i] {
             point *= point + norm;
@@ -354,7 +371,7 @@ impl NovelBasis {
         point * self.inverses[i]
     }
 
-    fn twiddles(&self, log: usize) -> Vec<Vec<F>> {
+    pub(super) fn twiddles(&self, log: usize) -> Vec<Vec<F>> {
         (0..log)
             .map(|i| {
                 let mut values = Vec::with_capacity(1 << (log - i - 1));
@@ -370,7 +387,13 @@ impl NovelBasis {
             .collect()
     }
 
-    fn evaluate_coset(&self, values: &mut [F], lanes: usize, offset: F, twiddles: &[Vec<F>]) {
+    pub(super) fn evaluate_coset(
+        &self,
+        values: &mut [F],
+        lanes: usize,
+        offset: F,
+        twiddles: &[Vec<F>],
+    ) {
         self.evaluate_stages(values, lanes, offset, twiddles, twiddles.len());
     }
 
@@ -782,6 +805,11 @@ fn hash_salted_leaves(codeword: &[F], salts: &[Seed], lanes: usize, leaves: &mut
             }
             16 => {
                 return hash_salted_leaves_batched::<16, { padded_leaf_bytes(16) }>(
+                    codeword, salts, leaves,
+                );
+            }
+            32 => {
+                return hash_salted_leaves_batched::<32, { padded_leaf_bytes(32) }>(
                     codeword, salts, leaves,
                 );
             }
@@ -1233,7 +1261,7 @@ mod tests {
 
     #[test]
     fn salted_leaf_batches_match_individual_hashes() {
-        for lanes in [8, 16] {
+        for lanes in [8, 16, 32] {
             for count in 0..=17 {
                 let codeword: Vec<_> = (0..count * lanes)
                     .map(|i| F::from_bits((i as u128 + 71) * 193))
@@ -1380,7 +1408,7 @@ mod tests {
 
     #[test]
     fn salted_streaming_matches_materialized_rows_and_leaves() {
-        for lanes_log in 0..=4 {
+        for lanes_log in 0..=5 {
             for rows_log in [0, 3] {
                 let code = Code {
                     message_log: rows_log + lanes_log,

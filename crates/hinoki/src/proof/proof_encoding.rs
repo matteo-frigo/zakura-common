@@ -29,10 +29,8 @@ impl HinokiProof {
     /// Verification checks the exact Merkle paths derived from the transcript.
     pub fn from_bytes(key: &HinokiKey, mut bytes: &[u8]) -> Option<Self> {
         let root = Root(take(&mut bytes)?);
-        let binding = Binding {
-            mixer_seed: take(&mut bytes)?,
-            values: take(&mut bytes)?,
-        };
+        let mixer_seed = take(&mut bytes)?;
+        let (values, mut bytes) = bytes.split_at_checked(key.beep.binding_bytes())?;
         let nonce = u64::from_le_bytes(take(&mut bytes)?);
 
         // Borrow the payloads until all sizes and framing have been checked.
@@ -60,7 +58,10 @@ impl HinokiProof {
         let bits = fp64_bit_sumcheck::Proof::read(bits, rounds)?;
         Some(Self {
             root,
-            binding,
+            binding: Binding {
+                mixer_seed,
+                values: values.to_vec(),
+            },
             nonce,
             pallas: pallas.to_vec(),
             bits,
