@@ -7,7 +7,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::{
     BinaryCircuit, CellAddress, InstanceShape,
     circuit::relation::{FieldSide, Relation},
-    pcs::{BinaryMasks, Policy, Shape},
+    pcs::{BinaryMasks, Policy, PolynomialPolicy, ScalarPolicy, Shape},
 };
 use halo2_proofs::plonk::{
     Circuit, ConstraintSystem,
@@ -239,6 +239,15 @@ impl HinokiKey {
         shape: Shape,
         active_words: usize,
     ) -> Result<Policy, String> {
+        let expanded = profile.ladder == OpeningProfile::EXPERIMENTAL_POLYNOMIAL_EXPANDED.ladder;
+        if expanded || profile.ladder == OpeningProfile::EXPERIMENTAL_POLYNOMIAL.ladder {
+            if profile.recursive_k != 4 || profile.query_grinding != 0 || profile.final_log != 0 {
+                return Err("invalid polynomial schedule".into());
+            }
+            return PolynomialPolicy::new(shape.log_packed_len(), active_words, expanded)
+                .map(Policy::Polynomial)
+                .ok_or_else(|| "unsupported polynomial payment profile".into());
+        }
         let rates = profile
             .ladder
             .strip_prefix("beep-mask-pallas-compact:")
@@ -264,7 +273,7 @@ impl HinokiKey {
             Some(second) => second.parse().map_err(debug_error)?,
             None => first.checked_add(1).ok_or("invalid BEEP parameters")?,
         };
-        Policy::new(
+        ScalarPolicy::new(
             shape.log_packed_len(),
             [first, second],
             profile.query_grinding,
@@ -272,6 +281,7 @@ impl HinokiKey {
             active_words,
             slack_logs,
         )
+        .map(Policy::Scalar)
         .ok_or_else(|| "invalid BEEP parameters".into())
     }
 }

@@ -58,6 +58,25 @@ pub struct OpeningProfile<'a> {
     pub final_log: usize,
 }
 
+impl OpeningProfile<'static> {
+    /// Experimental two-layer polynomial opening for the two supported
+    /// Ironwood payment layouts. No end-to-end security proof is available.
+    pub const EXPERIMENTAL_POLYNOMIAL: Self = Self {
+        ladder: "experimental-polynomial-v2",
+        row_log: Some(16),
+        recursive_k: 4,
+        query_grinding: 0,
+        final_log: 0,
+    };
+
+    /// Larger encoded tables for shorter experimental polynomial proofs.
+    /// The five-note statement also uses a taller witness grid.
+    pub const EXPERIMENTAL_POLYNOMIAL_EXPANDED: Self = Self {
+        ladder: "experimental-polynomial-expanded-v2",
+        ..Self::EXPERIMENTAL_POLYNOMIAL
+    };
+}
+
 /// Key for masked fp64 proofs with prime fingerprints.
 pub struct HinokiKey {
     pub(crate) relation: Relation,

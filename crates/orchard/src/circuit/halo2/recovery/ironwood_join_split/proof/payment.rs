@@ -4,7 +4,9 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use crate::backend::halo2_proofs::plonk::{Circuit, ConstraintSystem};
-use hinoki::{BinaryCircuitBuilder, HinokiKey, HinokiProof, HinokiVerifier, KeygenOptions};
+use hinoki::{
+    BinaryCircuitBuilder, HinokiKey, HinokiProof, HinokiVerifier, KeygenOptions, OpeningProfile,
+};
 
 use super::{
     super::{
@@ -30,6 +32,17 @@ const fn pinned_digest(notes: usize) -> &'static [u8] {
         5 => include_bytes!("../../../../../circuit_data/circuit_description_ironwood_payment_5"),
         _ => panic!("a payment has 2 or 5 inputs and outputs"),
     }
+}
+
+/// The larger tables favor shorter proofs. On five-note payments, a grid
+/// with twice as many rows also saves 328 bytes in the circuit reductions.
+const fn expanded_profile(notes: usize) -> OpeningProfile<'static> {
+    const FIVE_NOTE_ROW_LOG: usize = 17;
+    let mut profile = OpeningProfile::EXPERIMENTAL_POLYNOMIAL_EXPANDED;
+    if notes == 5 {
+        profile.row_log = Some(FIVE_NOTE_ROW_LOG);
+    }
+    profile
 }
 
 /// Circuit domain size for a payment of `notes` inputs and outputs. All its BLAKE2b is in
@@ -87,15 +100,54 @@ impl<const N: usize> BonsaiJoinSplitKey<N> {
     /// Compiles the statement and checks it against the pinned key digest of its size,
     /// so a prover and a verifier agree on the relation and its opening profile.
     pub fn new() -> Result<Self, String> {
-        let key = Self::compile()?;
+        let key = Self::compile(WIDE_FOLD_PROFILE)?;
         if key.key.key_digest() != pinned_digest(N) {
             return Err("compiled payment key differs from the pinned digest".into());
         }
         Ok(key)
     }
 
+    /// Experimental polynomial opening with the same encoded field payload
+    /// as BEEP. End-to-end soundness and zero knowledge remain open.
+    pub fn experimental_polynomial() -> Result<Self, String> {
+        let digest = match N {
+            2 => include_bytes!(
+                "../../../../../circuit_data/circuit_description_ironwood_payment_poly_equal"
+            ),
+            5 => include_bytes!(
+                "../../../../../circuit_data/circuit_description_ironwood_payment_poly_equal_5"
+            ),
+            _ => panic!("a payment has 2 or 5 inputs and outputs"),
+        };
+        Self::experimental(OpeningProfile::EXPERIMENTAL_POLYNOMIAL, digest)
+    }
+
+    /// Experimental polynomial opening with larger tables and fewer queries.
+    /// Its proofs require this same key on the verifier. The same research
+    /// limitations as [`Self::experimental_polynomial`] apply.
+    pub fn experimental_polynomial_expanded() -> Result<Self, String> {
+        let digest = match N {
+            2 => include_bytes!(
+                "../../../../../circuit_data/circuit_description_ironwood_payment_poly_expanded"
+            ),
+            5 => include_bytes!(
+                "../../../../../circuit_data/circuit_description_ironwood_payment_poly_expanded_5"
+            ),
+            _ => panic!("a payment has 2 or 5 inputs and outputs"),
+        };
+        Self::experimental(expanded_profile(N), digest)
+    }
+
+    fn experimental(profile: OpeningProfile<'_>, digest: &[u8]) -> Result<Self, String> {
+        let key = Self::compile(profile)?;
+        if key.key.key_digest() != digest {
+            return Err("compiled polynomial payment key differs from the pinned digest".into());
+        }
+        Ok(key)
+    }
+
     /// Compiles the statement without checking the pinned digest.
-    fn compile() -> Result<Self, String> {
+    fn compile(profile: OpeningProfile<'_>) -> Result<Self, String> {
         // The signature check is the last part of the binary circuit and
         // most of it, and it reads nothing of the parts before it. Build it
         // on another worker from the start, for the binary circuit to
@@ -110,16 +162,17 @@ impl<const N: usize> BonsaiJoinSplitKey<N> {
             // this one was a tenth of a second into the build.
             std::thread::scope(|scope| {
                 scope.spawn(|| signature.run());
-                Self::compile_with(|| signature.take().ok())
+                Self::compile_with(profile, || signature.take().ok())
             })
         }
         #[cfg(not(feature = "multicore"))]
-        Self::compile_with(|| None)
+        Self::compile_with(profile, || None)
     }
 
     /// [`Self::compile`], asking `signature` for the signature check when
     /// the binary circuit has come to it.
     fn compile_with(
+        profile: OpeningProfile<'_>,
         signature: impl FnOnce() -> Option<binary::Signature> + Send,
     ) -> Result<Self, String> {
         let circuit = BonsaiPayment::<N>::unknown();
@@ -171,7 +224,7 @@ impl<const N: usize> BonsaiJoinSplitKey<N> {
                 recipe = Some(made);
                 Ok(binary)
             },
-            WIDE_FOLD_PROFILE,
+            profile,
         )?;
         let recipe = recipe.expect("the key has the binary circuit of this recipe");
         Ok(Self { key, recipe })
@@ -369,7 +422,9 @@ mod tests {
     #[test]
     fn keys_match_the_pinned_digests() {
         fn check<const N: usize>(name: &str, packed_words: usize) {
-            let key = BonsaiJoinSplitKey::<N>::compile().unwrap().key;
+            let key = BonsaiJoinSplitKey::<N>::compile(WIDE_FOLD_PROFILE)
+                .unwrap()
+                .key;
             let digest = key.key_digest();
             if std::env::var_os("ORCHARD_CIRCUIT_TEST_GENERATE_NEW_PROOF").is_some() {
                 let path = std::format!("src/circuit_data/circuit_description_{name}");
@@ -393,8 +448,155 @@ mod tests {
             .num_threads(1)
             .build()
             .expect("a pool of one worker");
-        let key = pool.install(|| BonsaiJoinSplitKey::<2>::compile().unwrap().key);
+        let key = pool.install(|| {
+            BonsaiJoinSplitKey::<2>::compile(WIDE_FOLD_PROFILE)
+                .unwrap()
+                .key
+        });
         assert_eq!(key.key_digest(), pinned_digest(2));
+    }
+
+    /// Regenerate these fixtures separately from the default payment pins.
+    #[test]
+    fn polynomial_payment_fixtures() {
+        fn check<const N: usize>(name: &str, stored: &[u8], expanded: bool) {
+            let generate = std::env::var_os("HINOKI_GENERATE_EXPERIMENT").is_some();
+            let key = if generate {
+                let profile = if expanded {
+                    expanded_profile(N)
+                } else {
+                    OpeningProfile::EXPERIMENTAL_POLYNOMIAL
+                };
+                BonsaiJoinSplitKey::<N>::compile(profile).unwrap()
+            } else if expanded {
+                BonsaiJoinSplitKey::<N>::experimental_polynomial_expanded().unwrap()
+            } else {
+                BonsaiJoinSplitKey::<N>::experimental_polynomial().unwrap()
+            };
+            let digest = key.key.key_digest();
+            let (mut wallet, authorization) = Wallet::with_bonsai_key();
+            let witness: JoinSplitWitness<N> = wallet.witness();
+            let instance = witness.instance(SIGHASH);
+            let proof = if generate {
+                key.prove(&authorization, &witness, SIGHASH).unwrap()
+            } else {
+                Proof::new(stored.to_vec())
+            };
+            assert!(key.verify(&instance, &proof));
+            if generate {
+                fs::write(
+                    std::format!("src/circuit_data/circuit_description_{name}"),
+                    digest,
+                )
+                .unwrap();
+                fs::write(
+                    std::format!("src/circuit_data/circuit_proof_test_case_{name}.bin"),
+                    proof.as_ref(),
+                )
+                .unwrap();
+            }
+            let verifier = key.into_verifier();
+            assert!(verifier.verify(&instance, &proof));
+            assert!(!verifier.verify(&witness.instance([0; SIGHASH_BYTES]), &proof));
+            let mut bytes = proof.as_ref().to_vec();
+            bytes.pop();
+            assert!(!verifier.verify(&instance, &Proof::new(bytes)));
+            let default = BonsaiJoinSplitKey::<N>::new().unwrap();
+            assert!(!default.verify(&instance, &proof));
+            let scalar = default.prove(&authorization, &witness, SIGHASH).unwrap();
+            assert!(!verifier.verify(&instance, &scalar));
+            if !generate {
+                let other = if expanded {
+                    BonsaiJoinSplitKey::<N>::experimental_polynomial().unwrap()
+                } else {
+                    BonsaiJoinSplitKey::<N>::experimental_polynomial_expanded().unwrap()
+                };
+                assert!(!other.verify(&instance, &proof));
+            }
+        }
+        check::<2>(
+            "ironwood_payment_poly_equal",
+            include_bytes!(
+                "../../../../../circuit_data/circuit_proof_test_case_ironwood_payment_poly_equal.bin"
+            ),
+            false,
+        );
+        check::<2>(
+            "ironwood_payment_poly_expanded",
+            include_bytes!(
+                "../../../../../circuit_data/circuit_proof_test_case_ironwood_payment_poly_expanded.bin"
+            ),
+            true,
+        );
+        check::<5>(
+            "ironwood_payment_poly_equal_5",
+            include_bytes!(
+                "../../../../../circuit_data/circuit_proof_test_case_ironwood_payment_poly_equal_5.bin"
+            ),
+            false,
+        );
+        check::<5>(
+            "ironwood_payment_poly_expanded_5",
+            include_bytes!(
+                "../../../../../circuit_data/circuit_proof_test_case_ironwood_payment_poly_expanded_5.bin"
+            ),
+            true,
+        );
+    }
+
+    /// Time the payment API on a prepared key. Run once before taking samples.
+    #[test]
+    #[ignore = "full payment benchmark"]
+    fn benchmark_payment_opening() {
+        use std::time::Instant;
+        fn measure<const N: usize>() {
+            let samples =
+                std::env::var("HINOKI_SAMPLES").map_or(10, |s| s.parse::<usize>().unwrap());
+            let (mut wallet, authorization) = Wallet::with_bonsai_key();
+            let witness: JoinSplitWitness<N> = wallet.witness();
+            let instance = witness.instance(SIGHASH);
+            let key = if std::env::var_os("HINOKI_EXPANDED").is_some() {
+                BonsaiJoinSplitKey::<N>::experimental_polynomial_expanded().unwrap()
+            } else if std::env::var_os("HINOKI_POLYNOMIAL").is_some() {
+                BonsaiJoinSplitKey::<N>::experimental_polynomial().unwrap()
+            } else {
+                BonsaiJoinSplitKey::<N>::new().unwrap()
+            };
+            if let Some(dir) = std::env::var_os("HINOKI_REPLAY") {
+                let verifier = key.into_verifier();
+                for run in 0..=samples {
+                    let path = std::path::Path::new(&dir).join(std::format!("{N}-{run}.bin"));
+                    let proof = Proof::new(fs::read(path).unwrap());
+                    assert!(verifier.verify(&instance, &proof));
+                    std::println!("replay n={N} run={run} bytes={}", proof.as_ref().len());
+                }
+                return;
+            }
+            let mut proofs = Vec::new();
+            for run in 0..=samples {
+                let start = Instant::now();
+                let proof = key.prove(&authorization, &witness, SIGHASH).unwrap();
+                let elapsed = start.elapsed().as_micros();
+                std::println!(
+                    "payment n={N} run={run} bytes={} prove_us={elapsed}",
+                    proof.as_ref().len()
+                );
+                if let Some(dir) = std::env::var_os("HINOKI_SAVE") {
+                    let path = std::path::Path::new(&dir).join(std::format!("{N}-{run}.bin"));
+                    fs::write(path, proof.as_ref()).unwrap();
+                }
+                proofs.push(proof);
+            }
+            let verifier = key.into_verifier();
+            for (run, proof) in proofs.iter().enumerate() {
+                let start = Instant::now();
+                assert!(verifier.verify(&instance, proof));
+                let elapsed = start.elapsed().as_micros();
+                std::println!("payment n={N} run={run} verify_us={elapsed}");
+            }
+        }
+        measure::<2>();
+        measure::<5>();
     }
 
     fn two_note_key() -> &'static BonsaiJoinSplitKey<2> {
